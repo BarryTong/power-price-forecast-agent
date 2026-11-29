@@ -1,0 +1,43 @@
+{
+ "run": "2026-11-29T20:50:52+00:00",
+ "stage": "development",
+ "passed": false,
+ "fingerprint": "52fc9aa8801b74f75a1c67556189d07bd7af6e38fdbe384ae6de459466190087",
+ "checks": [
+  {
+   "check": "plan_frozen",
+   "passed": false,
+   "detail": "git unavailable: Command '['git', '-C', '/Users/willtang/Projects/power-price-forecast-agent', 'log', '-1', '--format=%cI', '--', 'EVAL_PLAN.md']' returned non-zero exit status 128."
+  },
+  {
+   "check": "perturbation",
+   "passed": true,
+   "detail": "74 passed in 71.54s (0:01:11)"
+  },
+  {
+   "check": "quantile_monotonicity",
+   "passed": true,
+   "detail": "9,512,704 forecast rows in 32 files"
+  },
+  {
+   "check": "block_bootstrap",
+   "passed": true,
+   "detail": "primary minus benchmark pinball -5.225, 95% interval -5.997 to -4.493"
+  },
+  {
+   "check": "reproducible",
+   "passed": true,
+   "detail": "rebuilt table differs in nothing; largest rerun forecast difference 0.0000"
+  },
+  {
+   "check": "timestamp_sensitivity",
+   "passed": false,
+   "detail": "60 min later publication: pinball 5.653 -> 5.810 (+2.79%); half-hours changed: {'fc_demand_nd_da_mw': 37907, 'fc_wind_bm_mw': 47198, 'fc_embedded_wind_mw': 35031, 'fc_embedded_solar_mw': 18445}"
+  },
+  {
+   "check": "block_bootstrap_delayed",
+   "passed": true,
+   "detail": "primary minus benchmark pinball -5.066, 95% interval -5.851 to -4.319"
+  }
+ ]
+}
