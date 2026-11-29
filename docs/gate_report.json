@@ -1,18 +1,18 @@
 {
- "run": "2026-11-29T20:50:52+00:00",
+ "run": "2026-11-29T20:55:02+00:00",
  "stage": "development",
  "passed": false,
- "fingerprint": "52fc9aa8801b74f75a1c67556189d07bd7af6e38fdbe384ae6de459466190087",
+ "fingerprint": "f101ed7f37cbef7956996ec136c838c9470ef2789134355c8ea098b01beb5335",
  "checks": [
   {
    "check": "plan_frozen",
-   "passed": false,
-   "detail": "git unavailable: Command '['git', '-C', '/Users/willtang/Projects/power-price-forecast-agent', 'log', '-1', '--format=%cI', '--', 'EVAL_PLAN.md']' returned non-zero exit status 128."
+   "passed": true,
+   "detail": "committed and unchanged"
   },
   {
    "check": "perturbation",
    "passed": true,
-   "detail": "74 passed in 71.54s (0:01:11)"
+   "detail": "74 passed in 69.71s (0:01:09)"
   },
   {
    "check": "quantile_monotonicity",
