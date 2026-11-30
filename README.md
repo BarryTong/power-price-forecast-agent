@@ -26,8 +26,12 @@ uv run python -m power_price_forecast_agent.report       # writes docs/results.m
   cannot be used to pick the model. Rolling was chosen after the results of all three had been seen on
   development data, so only the prospective test can check that choice.
 
-[EVAL_PLAN.md](EVAL_PLAN.md) is the pre-registration: selection rule, metrics, test window and the eval
-gate. `testlock.load_table` refuses data after the development period unless a person unlocks it, and
+[EVAL_PLAN.md](EVAL_PLAN.md) fixes the selection rule, metrics, test window and eval gate. It is a
+pre-registration **only for the holdout** (2026-12-01 to 2027-03-31). It was committed (2732eb0,
+2026-11-29 20:52 UTC) after the development forecasts had been made and seen. So every development result,
+including the choice of the primary model, is exploratory. The primary is computed from the stored forecasts by
+`selection.py` (the plan's section 3 rule), and the gate fails if it differs from the plan. See the plan's
+"Deviations and amendments (2026-11-30)". `testlock.load_table` refuses data after the development period unless a person unlocks it, and
 logs every request. Downloads drop rows dated after 2026-10-31; anything later belongs in `data/locked/`.
 This prevents accidents and leaves a trace. It does not stop code that reads files or calls the public
 APIs directly.
@@ -47,8 +51,10 @@ data.
 | cv | 10 time-ordered folds over 2024-2025 (66 days each, expanding fit) | one fit on 2024-2025 |
 | rolling | monthly forecasts of 2025, one more month of fit each step | monthly refits |
 
-Settings are chosen by lowest mean pinball loss, separately for each model, target and scheme.
-Windows are defined in `windows.py`.
+Within each scheme, settings are chosen by lowest mean pinball loss, separately for each model, target and
+scheme. These per-scheme picks are a **secondary analysis**. The primary model is chosen once, by EVAL_PLAN.md
+section 3: the lowest pooled pinball over all candidates on the rolling forecasts of 2025-01 to 2026-10
+(`selection.py`). Windows are defined in `windows.py`.
 
 ### Information boundary and inputs
 - Day D is forecast at D-1 10:00 UK. The target history runs to D-2, plus D-1 periods ending by 08:00.
@@ -80,6 +86,54 @@ Windows are defined in `windows.py`.
 - Battery: 50 MW / 100 MWh, 95 % efficiency each way, at most 1 cycle a day, starts and ends each day
   half full. Scheduled on the median forecast, settled at the realised MID price; no fees or
   degradation cost, and the battery is assumed not to move the price.
+
+## MCP server
+
+`power_price_forecast_agent/mcp_server.py` lets an agent replay the backtest through three tools.
+It is **as-of only**: for delivery date D every answer uses what was knowable at D-1 10:00 UK, and only
+development dates (to 2026-10-31) are served. Later dates are refused and the refusal is logged in
+`docs/test_access_log.jsonl`. The server removes `EVAL_UNLOCK_TEST` from its own environment, and reads data
+only through `testlock.load_table` and `testlock.load_history`.
+
+- `forecast_price` serves the stored backtest forecast (`data/results/forecasts/`), bit-for-bit, with the
+  setting the experiment chose for that model, target and scheme (`data/results/metrics.csv`). Nothing is
+  refitted. Coverage by scheme: rolling 2025-01-01 to 2026-10-31, holdout from 2025-07-01, cv from 2024-03-12.
+  The tool is model `chronos2` by default. `is_registered_primary` compares a response with the primary
+  the eval gate computed (`docs/gate_report.json`, `selection.primary`). The tool serves the experiment's per-scheme setting,
+  which for LightGBM spread rolling (`num_leaves=63`, 200 trees) is not the primary (`num_leaves=15`, 500
+  trees), so today no response is the primary.
+- `explain_inputs` re-selects every input vintage from the downloaded history (with `neso_time` conversion)
+  and checks that the table holds the newest publication at or before the decision time. Weather and
+  holidays carry no publication stamp.
+- `optimise_battery` runs the backtest MILP (`battery.dispatch`; the day ends at its starting state of charge).
+  `prices="actual"` trades only periods with a MID price, as the backtest's perfect foresight. Forecast and
+  list prices trade every period. The backtest instead blanks forecast strategies where no MID price later
+  appeared, which needs data from after the decision time.
+- Every response carries `gate_passed` (from `docs/gate_report.json`, currently false) and
+  `data_period` (always `development`).
+
+Run (stdio transport):
+
+```bash
+uv run python -m power_price_forecast_agent.mcp_server
+```
+
+Register with Claude Code, from the repository root:
+
+```bash
+claude mcp add power-forecast -- uv --directory "$PWD" run python -m power_price_forecast_agent.mcp_server
+```
+
+Example calls (arguments as JSON):
+
+```text
+forecast_price    {"delivery_date": "2026-03-29", "model": "lightgbm", "target": "spread", "scheme": "rolling"}
+explain_inputs    {"delivery_date": "2026-03-29"}
+optimise_battery  {"delivery_date": "2026-03-29", "prices": "forecast", "model": "lightgbm", "target": "spread"}
+optimise_battery  {"delivery_date": "2026-03-29", "prices": "actual", "power_mw": 50, "energy_mwh": 100}
+```
+
+`tests/test_mcp_server.py` drives the server through an in-memory MCP client.
 
 ## NESO timestamp check
 

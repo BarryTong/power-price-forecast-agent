@@ -121,7 +121,18 @@ for s in SCHEMES:
     rank = t_all.index[(t_all.model == v.model) & (t_all.target == v.target)][0] + 1
     picks.append([s, f"{NAMES[v.model]}, {v.target}", f"{v.pinball:.3f}",
                   f"{test_row(v.model, v.target, s).pinball:.3f}", f"{rank} of {len(t_all)}"])
-picks_t = table(["Scheme", "Lowest validation pinball", "Validation", "2026 test", "Rank on test"], picks, left=2)
+picks_t = table(["Scheme", "Secondary: lowest validation pinball", "Validation", "2026 test", "Rank on test"],
+                picks, left=2)
+
+# the registered primary, as the gate computed it from EVAL_PLAN.md section 3
+sel = gate_report["selection"]
+plan_sel = prereg.plan()["selection"]
+primary_t = table(["Role", "Model", "Target", "Setting", f"Pinball {plan_sel['start']} to {plan_sel['end']}"],
+    [[role, NAMES[sel[key]["model"]], sel[key]["target"], setting(sel[key]["model"], sel[key]["config"]),
+      f"{score:.4f}" if score is not None else ""]
+     for role, key, score in [("**Primary**", "primary", sel["primary_pinball"]),
+                              ("Runner-up", "runner_up", sel["runner_up_pinball"]),
+                              ("Benchmark", "benchmark", None)]], left=4)
 
 fit_t = table(["Model", "Target", "Frozen to Jun 2025", "One fit to Dec 2025", "Monthly refit"],
     [[NAMES[mo], t] + [f"{fit.loc[(mo, t, 'rolling', f)].pinball:.3f}"
@@ -333,7 +344,23 @@ Eval gate run {gate_report['run']}:
 
 {gate_t}
 
-## Summary
+## Registered primary
+
+Chosen by the rule of EVAL_PLAN.md section 3 (`selection.py`), checked against the plan by the gate: the
+lowest mean pinball over every model, target and setting, on the monthly rolling forecasts of
+{plan_sel['start']} to {plan_sel['end']}. These months are development data, so this choice is exploratory
+until the holdout.
+
+{primary_t}
+
+The runner-up is {sel['gap']:.4f} behind ({sel['gap_pct']:.2f}%): the choice is within noise. The plan adds
+no tie-break and does not switch for an insignificant gap.
+
+## Summary (secondary analysis)
+
+Everything below compares the settings each scheme chose for itself (each model, target and scheme
+separately, on 2025 validation days). These per-scheme picks are a secondary analysis; they do not choose
+the primary.
 
 | Question | Answer |
 |---|---|
@@ -413,8 +440,9 @@ outturns of D-7 and the embedded forecasts for D.
 | cv | 10 folds over 2024–2025, each 66 days, fitted on everything before | one fit on 2024–2025 |
 | rolling | the 12 months of 2025, fitted on everything before each month | refit every month |
 
-**Criterion:** the lowest mean pinball loss on the scheme's own validation days, chosen separately for
-each model, target and scheme. Pinball was used because it scores the whole forecast distribution.
+**Criterion (secondary analysis):** the lowest mean pinball loss on the scheme's own validation days,
+chosen separately for each model, target and scheme. Pinball was used because it scores the whole forecast
+distribution. The registered primary is chosen differently, by EVAL_PLAN.md section 3 (see the top).
 
 Validation numbers of different schemes cover different days, so compare them only within a scheme.
 Each chosen setting's validation score is the best of its grid, so it flatters that model, more so for
