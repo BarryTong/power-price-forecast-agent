@@ -90,3 +90,42 @@
 
 ## 修订记录
 （无）
+- 2026-11-30：见下方 “Deviations and amendments (2026-11-30)”。正文和 JSON 未改动。
+
+## Deviations and amendments (2026-11-30)
+
+Recorded before any holdout price exists (the holdout starts 2026-12-01). All text above is unchanged. This
+section adds to it and does not replace it.
+
+1. **What this plan pre-registers.** The plan was committed in 2732eb0 at 2026-11-29 20:52:05 UTC. That was
+   after every development forecast had been made (the stored forecasts are dated 17:27 to 20:46 UTC that
+   day) and after the development results had been seen. Section 1's statement that the plan was written
+   before test data was read holds for the holdout only.
+   - **Development results** (2024-01-01 to 2026-10-31), including the section 3 selection and the section 4
+     table, are **exploratory**.
+   - **This plan is a pre-registration only for the holdout**, 2026-12-01 to 2027-03-31.
+2. **The primary is computed, not entered by hand.** The `primary` and `benchmark` in the JSON block were
+   typed in; no code computed them.
+   - From this amendment, `src/power_price_forecast_agent/selection.py` computes both with the section 3 rule
+     from the stored forecasts.
+   - A new gate check, `selection_matches_plan`, fails if either differs from the JSON. It is added to
+     section 7.
+   - Run on 2026-11-30, the rule gives the JSON's primary (LightGBM, spread,
+     `target_mode=level;num_leaves=15;min_data_in_leaf=500;rounds=500`) and benchmark (seasonal naive,
+     spread, `window_days=182;block_hours=4`). 102 candidates, none eliminated.
+   - **The primary is not amended. The JSON is unchanged.**
+3. **The choice is within noise.**
+   - The top two candidates are both LightGBM spread: `num_leaves=15, min_data_in_leaf=500, rounds=500`
+     (5.6525) and `num_leaves=63, min_data_in_leaf=500, rounds=200` (5.6590). They differ by 0.0064
+     pinball (0.11 %).
+   - As section 3 says, the minimum is taken and the choice does not switch for an insignificant gap. No
+     tie-break is added; `selection.py` stops with an error on an exact tie.
+   - Correction to section 4, whose text is left as written: the runner-up is that LightGBM setting, not
+     Chronos-2. Chronos-2 (spread, `context_days=170`) is fifth.
+4. **The experiment's per-scheme picks are a secondary analysis.**
+   - `experiment.evaluate` picks a setting separately for each model, target and scheme on that scheme's 2025
+     validation days. For LightGBM spread under rolling it picks `num_leaves=63, rounds=200`.
+   - It also drops a half-hour for every model when any forecast there is non-finite, instead of eliminating
+     the candidate.
+   - These picks, and everything in `docs/results.md` that ranks them, are secondary. They do not choose the
+     primary or the benchmark.
