@@ -58,6 +58,37 @@ def test_every_granted_read_is_logged(sandbox, monkeypatch) -> None:
     assert [(e["granted"], e["reason"]) for e in log(sandbox)] == [(True, "final run")] * 2
 
 
+@pytest.mark.parametrize("name, column", [("ocnmfd", "forecastDate"), ("sap", "gas_day"),
+                                          ("demand_forecast_da", "Date")])
+def test_load_history_drops_rows_after_the_development_period(sandbox, monkeypatch,
+                                                              name, column) -> None:
+    hist = sandbox / "history"
+    hist.mkdir()
+    monkeypatch.setattr(history, "HIST", hist)
+    pd.DataFrame({column: ["2026-10-30", "2026-10-31", "2026-11-01", "2026-12-05"]}) \
+        .to_parquet(hist / f"{name}.parquet")
+    assert testlock.load_history(name)[column].tolist() == ["2026-10-30", "2026-10-31"]
+    assert not (sandbox / "log.jsonl").exists()  # development reads are not test access
+
+
+def test_load_history_has_no_unlock(sandbox, monkeypatch) -> None:
+    """Even with the unlock switched on, raw rows after the development period never pass."""
+    hist = sandbox / "history"
+    hist.mkdir()
+    monkeypatch.setattr(history, "HIST", hist)
+    monkeypatch.setenv(testlock.ENV, "1")
+    pd.DataFrame({"gas_day": ["2026-10-31", "2026-12-05"]}).to_parquet(hist / "sap.parquet")
+    assert testlock.load_history("sap")["gas_day"].tolist() == ["2026-10-31"]
+
+
+def test_load_history_refuses_unknown_or_missing_sources(sandbox, monkeypatch) -> None:
+    monkeypatch.setattr(history, "HIST", sandbox / "nothing")
+    with pytest.raises(ValueError, match="unknown source"):
+        testlock.load_history("locked_test_table")
+    with pytest.raises(FileNotFoundError, match="history"):
+        testlock.load_history("sap")
+
+
 def test_plan_matches_the_periods_it_describes() -> None:
     plan = prereg.plan()
     assert plan["development"]["end"] < plan["test"]["start"]

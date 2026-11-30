@@ -65,3 +65,18 @@ def load_table(*, unlock_test: bool = False, reason: str | None = None) -> pd.Da
         extra["settlement_date"] = pd.to_datetime(extra["settlement_date"])
         df = pd.concat([df, extra[extra["settlement_date"] > df["settlement_date"].max()]])
     return df.reset_index(drop=True)
+
+
+def load_history(name: str) -> pd.DataFrame:
+    """One downloaded source (``history.PULLS``), with every row that describes a
+    date after the development period dropped. For audit tools that need
+    publication stamps the modelling table does not keep; models use
+    ``load_table``. There is no unlock: test-period raw data never passes here."""
+    from . import history  # history imports this module
+
+    if name not in history.PULLS:
+        raise ValueError(f"unknown source {name!r}")
+    path = history.HIST / f"{name}.parquet"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} is missing: run power_price_forecast_agent.history")
+    return history.trim(name, pd.read_parquet(path), development_end())
