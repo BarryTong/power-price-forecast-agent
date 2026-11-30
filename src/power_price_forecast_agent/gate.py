@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
-from . import dataset, models as m, prereg, testlock
+from . import dataset, models as m, prereg, selection, testlock
 from . import windows as w
 from .experiment import RESULTS, block_bootstrap
 from .features import TARGET
@@ -65,6 +65,17 @@ def check_quantiles(tolerance: float) -> dict:
             bad.append(f"{path.name}: {problem}")
     detail = "; ".join(bad) or f"{rows:,} forecast rows in {len(files)} files"
     return result("quantile_monotonicity", files and not bad, detail)
+
+
+def check_selection(chosen: dict, plan: dict) -> dict:
+    """The primary and benchmark in the plan's JSON are the ones its rule picks
+    (``selection.py``), not values entered by hand."""
+    problems = selection.disagreements(chosen, plan)
+    detail = "; ".join(problems) or (
+        f"rule picks the plan's primary and benchmark; runner-up {chosen['runner_up']['model']} "
+        f"{chosen['runner_up']['target']} {chosen['runner_up']['config']} is "
+        f"{chosen['gap']:.4f} behind ({chosen['gap_pct']:.2f}%)")
+    return result("selection_matches_plan", not problems, detail)
 
 
 def bootstrap_difference(y, primary, benchmark, days, settings: dict) -> dict:
@@ -193,14 +204,17 @@ def run() -> dict:
     rows = selection_rows(df)
     y, days = df[TARGET].to_numpy()[rows], df["settlement_date"].to_numpy()[rows]
     benchmark = stored(df, plan["benchmark"])
+    chosen = selection.select(selection.scores(df))
 
-    checks = [check_plan_frozen(), check_perturbation(), check_quantiles(settings["quantile_tolerance"]),
+    checks = [check_plan_frozen(), check_selection(chosen, plan), check_perturbation(),
+              check_quantiles(settings["quantile_tolerance"]),
               check_bootstrap(bootstrap_difference(y, stored(df, plan["primary"]), benchmark,
                                                    days, settings)),
               *check_timestamps(df, benchmark)]
     report = {"run": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "stage": "development", "passed": all(c["passed"] for c in checks),
-              "fingerprint": fingerprint(), "checks": checks}
+              "fingerprint": fingerprint(),
+              "selection": {"scheme": plan["selection"]["scheme"], **chosen}, "checks": checks}
     REPORT.write_text(json.dumps(report, indent=1) + "\n")
     return report
 
