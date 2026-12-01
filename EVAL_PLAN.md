@@ -1,79 +1,101 @@
-# 评估预注册（EVAL_PLAN）
+# Evaluation pre-registration (EVAL_PLAN)
 
-登记日期：2026-11-29。本文件在任何 test 数据被下载或读取之前写定并 commit。
-**看到 test 结果之后，任何人（包括 agent）都不得修改本文件。**
-在此之前如需修改，须单独 commit 并在文末“修订记录”写明原因。
+Registered: 2026-11-29. This file was written and committed before any test data was downloaded or read.
+**Once test results have been seen, no one (including an agent) may modify this file.**
+Before that, any change must be its own commit, with the reason written in the "Revision log" at the end.
 
-文末的 JSON 块是代码实际读取的参数；它与正文不一致时视为错误，须在 test 之前修正。
+The JSON block at the end holds the parameters the code actually reads. If it disagrees with the text, that is
+an error and must be corrected before the test.
 
-## 1. 登记时已经知道什么
-- 2024-01-01 至 2026-10-31 的全部数据和结果都已看过（见 `docs/results.md`）。因此这段时间只是**开发数据**，
-  其中 2026 年 1–10 月不再称为 test，任何基于它的结论都是探索性的。
-- 2026-11-01 至 11-07 的数据（含价格）在早期的一周数据集里出现过。11 月整月不用于选择，也不计分，
-  只在 test 阶段作为训练历史使用。
-- 选择规则是在看过开发数据之后定的。对规则的检验只来自 test 窗口。
+## 1. What was already known at registration
+- All data and results from 2024-01-01 to 2026-10-31 have been seen (see `docs/results.md`). This period is
+  therefore **development data** only. January–October 2026 is no longer called the test, and any conclusion
+  based on it is exploratory.
+- Data for 2026-11-01 to 11-07 (including prices) appeared in an earlier one-week dataset. The whole of November
+  is not used for selection and is not scored; it is used only as training history in the test phase.
+- The selection rule was set after the development data had been seen. The rule is tested only by the test
+  window.
 
-## 2. 数据划分
-| 用途 | 日期（settlement date） |
+## 2. Data split
+| Use | Dates (settlement date) |
 |---|---|
-| 开发（训练、调参、选择） | 2024-01-01 至 2026-10-31 |
-| 不计分的缓冲期 | 2026-11-01 至 2026-11-30 |
-| **Test（只评估一次）** | **2026-12-01 至 2027-03-31** |
+| Development (training, tuning, selection) | 2024-01-01 to 2026-10-31 |
+| Unscored buffer | 2026-11-01 to 2026-11-30 |
+| **Test (evaluated once only)** | **2026-12-01 to 2027-03-31** |
 
-## 3. 候选与选择规则
-- **主方案：rolling（每月重训）。** holdout 和 cv 只作探索性对照，不得用来选模型。选定 rolling 时已经看过三种方案
-  在开发数据上的结果，因此它只能由 test 窗口来检验。
-- 候选：seasonal naive、LightGBM、SARIMAX、Chronos-2，各自在 price 和 spread（price − 2.0 × 已知气价）
-  两个 target 上，参数网格以本次 commit 的 `models.py` 为准。
-  2.0 是热耗率（MWh_th/MWh_e），相当于 50% 效率，不含碳成本。
-- 评估方式：月度滚动。2025-01 至 2026-10 的每个月，用该月开始前两天为止的全部数据训练，再预测该月。
-- **选择指标：这 22 个月里所有有价格的半小时上，10 个分位数的平均 pinball loss（按半小时汇总，不按月平均）。**
-- 规则：平均 pinball 最低的（模型, target, 参数）是唯一的主模型。有非有限预测值的候选直接淘汰。
-  不因差异不显著而改选。
-- 基准：用同一规则在 seasonal naive 内部选出的设置。
+## 3. Candidates and selection rule
+- **Primary scheme: rolling (retrained monthly).** Holdout and cv are exploratory comparisons only and must not
+  be used to select models. Rolling was chosen after the results of all three schemes on development data had
+  been seen, so it can be tested only by the test window.
+- Candidates: seasonal naive, LightGBM, SARIMAX and Chronos-2, each on two targets, price and spread
+  (price − 2.0 × known gas price). Parameter grids are as in `models.py` at this commit.
+  2.0 is the heat rate (MWh_th/MWh_e), equivalent to 50% efficiency, excluding carbon cost.
+- Evaluation: monthly rolling. For each month from 2025-01 to 2026-10, train on all data up to two days before
+  the month starts, then forecast that month.
+- **Selection metric: mean pinball loss over the 10 quantiles, across every half-hour with a price in these 22
+  months (pooled over half-hours, not averaged by month).**
+- Rule: the (model, target, parameters) with the lowest mean pinball is the single primary model. A candidate
+  with any non-finite forecast is eliminated outright.
+  The choice is not switched because a difference is not significant.
+- Benchmark: the setting chosen by the same rule within seasonal naive.
 
-## 4. 按规则得到的结果（只用开发数据）
-| 角色 | 模型 | target | 参数 | 开发期 pinball |
+## 4. Results under the rule (development data only)
+| Role | Model | Target | Parameters | Development pinball |
 |---|---|---|---|---:|
-| **主模型** | LightGBM | spread | level, num_leaves=15, min_data_in_leaf=500, rounds=500 | 5.653 |
-| 基准 | Seasonal naive | spread | window_days=182, block_hours=4 | 10.873 |
+| **Primary** | LightGBM | spread | level, num_leaves=15, min_data_in_leaf=500, rounds=500 | 5.653 |
+| Benchmark | Seasonal naive | spread | window_days=182, block_hours=4 | 10.873 |
 
-数字来自加入需求预测补齐（第 5 节）之后重跑的全部候选；补齐前主模型和基准也是这两个。
-第二名 Chronos-2（spread, context_days=170）为 5.693，与主模型只差 0.040，两者实质上打平。
-主模型之所以是 LightGBM，只是因为规则取最小值。
+The numbers come from rerunning all candidates after the demand-forecast fill-in (section 5) was added; before
+the fill-in, the primary and benchmark were also these two.
+The runner-up, Chronos-2 (spread, context_days=170), scores 5.693, only 0.040 behind the primary; the two are
+effectively tied. The primary is LightGBM only because the rule takes the minimum.
 
-## 5. Test 阶段的做法
-- 2026-12、2027-01、02、03 每个月：用该月开始前两天为止的全部数据重训，预测该月。参数不变。
-- NESO 日前需求预测在截止时未发布的半小时，用 D-7 实际需求加当时的分布式风光估计、减 D 日分布式风光预测补齐
-  （`dataset.demand_fallback`）。
-- 特征、信息边界（D-1 10:00 UK）、时间戳处理与本次 commit 相同。任何代码改动都要作为“偏离”列出原因。
-- 某个数据源停更或格式变化时，记录为偏离，不得借机改模型或参数。
-- 没有价格的半小时不计分。
-- Test 数据只在 2027-04-01 之后、为最终评估读取；每次读取都写入 `docs/test_access_log.jsonl`。
-- 下载时丢弃 2026-10-31 之后日期的行；之后的数据只能放在 `data/locked/`。
-- 下载和跑 test 的脚本在登记时**尚未编写**，须在读取 test 数据之前写好并 commit。
+## 5. Procedure in the test phase
+- For each of 2026-12, 2027-01, 02 and 03: retrain on all data up to two days before the month starts and
+  forecast that month. Parameters are unchanged.
+- For half-hours whose NESO day-ahead demand forecast had not been published by the cutoff, fill in with D-7
+  actual demand plus the embedded wind and solar estimate at that time, minus the day-D embedded wind and solar
+  forecast (`dataset.demand_fallback`).
+- Features, the information boundary (D-1 10:00 UK) and timestamp handling are the same as at this commit. Any
+  code change must be listed as a "deviation" with its reason.
+- If a data source stops updating or changes format, record it as a deviation. It must not be used as an
+  occasion to change the model or parameters.
+- Half-hours without a price are not scored.
+- Test data is read only after 2027-04-01, for the final evaluation. Every read is written to
+  `docs/test_access_log.jsonl`.
+- When downloading, discard rows dated after 2026-10-31. Later data may be kept only in `data/locked/`.
+- The scripts that download and run the test had **not yet been written** at registration. They must be written
+  and committed before test data is read.
 
-## 6. 指标
-- **主要指标：** test 窗口的平均 pinball loss，主模型对比基准。
-- 次要指标（只做描述，不用于改结论）：MAE、CRPS、80%/90% 覆盖率、电池调度收入（规格见 `battery.py`）。
-- 其他模型在 test 上的结果可以报告，但必须标为探索性，不得据此更换主模型。
+## 6. Metrics
+- **Primary metric:** mean pinball loss over the test window, primary model versus benchmark.
+- Secondary metrics (descriptive only, not used to change conclusions): MAE, CRPS, 80%/90% coverage, battery
+  dispatch revenue (specification in `battery.py`).
+- Test results for other models may be reported, but must be labelled exploratory and must not be used to
+  replace the primary model.
 
-## 7. Eval gate：任何一项不通过，结果不得写入 results.md
-1. **本文件已冻结：** 已 commit、无未提交改动，且最后一次改动早于第一次 test 数据读取。
-2. **扰动测试（所有模型、两个 target）：** 改动决策时刻无法知道的任何数据，预测须逐位不变
-   （`tests/test_no_lookahead.py`，连同时间戳换算测试）。
-3. **时间戳敏感性：** 把所有按发布时间戳挑选的预测输入的截止时刻提前 1 小时（等价于每个发布时间晚 1 小时），
-   重建数据并重跑主模型。须同时满足：pinball 相对变化不超过 2%；仍满足第 5 项；
-   不做延迟时能复现已保存的数据表和预测。
-4. **分位数单调性：** 所有保存的预测都是有限值，且 10 个分位数不交叉（容差 0.0001 £/MWh）。
-5. **Block bootstrap：** 主模型减基准的逐日平均 pinball 差，按 7 天为一块循环重抽样 10,000 次，种子 0，
-   95% 分位区间的**上界须小于 0**。
-- 报告中任何其他“A 优于 B”的说法，区间包含 0 时必须标明不显著。
-- **登记时的 gate 状态：第 3 项未通过。** 延迟 1 小时后主模型 pinball 5.653 → 5.810（+2.79%，门槛 2%）。
-  原因是 NESO 日前需求预测在截止前 15–27 分钟才发布，延迟后几乎每天都缺，只能用第 5 节的补齐值。
-  门槛不变；在 gate 通过之前 `docs/results.md` 不得重写。其余各项（第 2、4、5 项，含延迟后的 bootstrap）通过。
+## 7. Eval gate: if any item fails, results must not be written to results.md
+1. **This file is frozen:** committed, with no uncommitted changes, and last changed before the first read of
+   test data.
+2. **Perturbation test (all models, both targets):** changing any data that could not be known at decision time
+   must leave forecasts bit-for-bit unchanged (`tests/test_no_lookahead.py`, together with the timestamp
+   conversion tests).
+3. **Timestamp sensitivity:** move the cutoff for every forecast input selected by publication timestamp 1 hour
+   earlier (equivalent to every publication being 1 hour later), rebuild the data and rerun the primary model.
+   All of these must hold: the relative change in pinball is no more than 2%; item 5 still passes; and without
+   the delay, the saved data tables and forecasts are reproduced.
+4. **Quantile monotonicity:** all saved forecasts are finite, and the 10 quantiles do not cross (tolerance
+   0.0001 £/MWh).
+5. **Block bootstrap:** resample the daily mean pinball difference, primary minus benchmark, 10,000 times in
+   circular 7-day blocks, seed 0. The **upper bound of the 95% percentile interval must be below 0**.
+- Any other "A beats B" claim in the report must be marked not significant when its interval includes 0.
+- **Gate status at registration: item 3 fails.** With the 1-hour delay the primary's pinball goes 5.653 → 5.810
+  (+2.79%, threshold 2%). The cause is that the NESO day-ahead demand forecast is published only 15–27 minutes
+  before the cutoff, so with the delay it is missing almost every day and only the section 5 fill-in can be
+  used. The threshold is unchanged; `docs/results.md` must not be rewritten until the gate passes. The other
+  items (2, 4 and 5, including the bootstrap with the delay) pass.
 
-## 机器可读参数
+## Machine-readable parameters
 ```json
 {
   "registered": "2026-11-29",
@@ -88,9 +110,14 @@
 }
 ```
 
-## 修订记录
-（无）
-- 2026-11-30：见下方 “Deviations and amendments (2026-11-30)”。正文和 JSON 未改动。
+## Revision log
+(none)
+- 2026-11-30: see "Deviations and amendments (2026-11-30)" below. The text and JSON are unchanged.
+- 2026-12-01: the text above the 2026-11-30 amendments, and this log, translated from Chinese into English so
+  that readers who do not read Chinese can follow the plan. No change of meaning; the JSON block is
+  byte-identical. No test data had been read: the only entry in `docs/test_access_log.jsonl` (2026-11-30) was a
+  refused request. The original wording is at commit c540a7d and governs if the two ever differ. Where the
+  2026-11-30 amendments say the text above is unchanged, they refer to that original wording.
 
 ## Deviations and amendments (2026-11-30)
 
