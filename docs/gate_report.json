@@ -1,8 +1,8 @@
 {
- "run": "2026-12-01T21:08:44+00:00",
+ "run": "2026-12-01T21:32:22+00:00",
  "stage": "development",
  "passed": false,
- "fingerprint": "58616d3173baf3ecbbbb17bebe9daa3b803aba6e81cc5abb2930a0fb326d8733",
+ "fingerprint": "b0e749f45120b5b02aabdb0c35838a246761dd3275e0d778d965b05c7833b6e1",
  "selection": {
   "scheme": "monthly_rolling",
   "primary": {
@@ -41,7 +41,7 @@
   {
    "check": "perturbation",
    "passed": true,
-   "detail": "74 passed in 70.47s (0:01:10)"
+   "detail": "74 passed in 68.95s (0:01:08)"
   },
   {
    "check": "quantile_monotonicity",
