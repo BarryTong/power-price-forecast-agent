@@ -95,17 +95,32 @@ development dates (to 2026-10-31) are served. Later dates are refused and the re
 `docs/test_access_log.jsonl`. The server removes `EVAL_UNLOCK_TEST` from its own environment, and reads data
 only through `testlock.load_table` and `testlock.load_history`.
 
-- `forecast_price` serves the stored backtest forecast (`data/results/forecasts/`), bit-for-bit, with the
-  setting the experiment chose for that model, target and scheme (`data/results/metrics.csv`). Nothing is
+- `forecast_price` serves the stored backtest forecasts (`data/results/forecasts/`) bit-for-bit. Nothing is
   refitted. Coverage by scheme: rolling 2025-01-01 to 2026-10-31, holdout from 2025-07-01, cv from 2024-03-12.
-  The tool is model `chronos2` by default. `is_registered_primary` compares a response with the primary
-  the eval gate computed (`docs/gate_report.json`, `selection.primary`). The tool serves the experiment's per-scheme setting,
-  which for LightGBM spread rolling (`num_leaves=63`, 200 trees) is not the primary (`num_leaves=15`, 500
-  trees), so today no response is the primary.
+  - **Default: the registered primary.** Called with no `model`, `target` or `scheme`, it serves the primary
+    the eval gate computed by EVAL_PLAN.md's selection rule. That primary is read from `docs/gate_report.json`
+    (`selection.primary`) and is not hard-coded; it is currently LightGBM spread, monthly rolling,
+    `num_leaves=15`, 500 trees. The rows are the same stored rolling forecasts that `gate.stored()` scores. The
+    response has `analysis: "registered_primary"` and `is_registered_primary: true`. If the gate report has no
+    computed primary, the call is refused. It never falls back to another model.
+  - **Explicit arguments: secondary analysis.** Naming any of `model`, `target` or `scheme` serves the
+    experiment's per-scheme setting for that combination (`data/results/metrics.csv`), labelled
+    `analysis: "secondary"`. Arguments left out are filled from the primary's model, target and scheme, so
+    `{"target": "spread"}` serves LightGBM spread rolling. The no-argument call always serves the primary.
+    An explicit or partial request serves the per-scheme setting and is labelled registered_primary only if
+    that setting equals the primary's; today it never does (LightGBM spread rolling is num_leaves=63,
+    rounds=200; the primary is 15 / 500). `analysis` is `"registered_primary"` exactly when
+    `is_registered_primary` is true.
+  - `day_used_to_choose_setting` is true for the primary on every day of the selection period
+    (2025-01-01 to 2026-10-31), because that is the period it was chosen on. For secondary requests it
+    follows the experiment's per-scheme choice period (rolling: 2025), but every rolling day from 2025-01-01
+    to 2026-10-31 was scored when the gate chose the primary.
 - `explain_inputs` re-selects every input vintage from the downloaded history (with `neso_time` conversion)
   and checks that the table holds the newest publication at or before the decision time. Weather and
   holidays carry no publication stamp.
 - `optimise_battery` runs the backtest MILP (`battery.dispatch`; the day ends at its starting state of charge).
+  `prices="forecast"` uses the median of `forecast_price` with the same rules: the registered primary when no
+  `model`, `target` or `scheme` is given, otherwise a secondary analysis (see `analysis` in the response).
   `prices="actual"` trades only periods with a MID price, as the backtest's perfect foresight. Forecast and
   list prices trade every period. The backtest instead blanks forecast strategies where no MID price later
   appeared, which needs data from after the decision time.
@@ -127,9 +142,10 @@ claude mcp add power-forecast -- uv --directory "$PWD" run python -m power_price
 Example calls (arguments as JSON):
 
 ```text
-forecast_price    {"delivery_date": "2026-03-29", "model": "lightgbm", "target": "spread", "scheme": "rolling"}
+forecast_price    {"delivery_date": "2026-03-29"}                                                (registered primary)
+forecast_price    {"delivery_date": "2026-03-29", "model": "lightgbm", "target": "spread", "scheme": "rolling"}  (secondary)
 explain_inputs    {"delivery_date": "2026-03-29"}
-optimise_battery  {"delivery_date": "2026-03-29", "prices": "forecast", "model": "lightgbm", "target": "spread"}
+optimise_battery  {"delivery_date": "2026-03-29", "prices": "forecast"}                          (registered primary)
 optimise_battery  {"delivery_date": "2026-03-29", "prices": "actual", "power_mw": 50, "energy_mwh": 100}
 ```
 

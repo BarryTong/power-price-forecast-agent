@@ -64,12 +64,12 @@ def test_tools_are_listed_with_their_input_schemas() -> None:
     f = tools["forecast_price"].input_schema
     assert f["required"] == ["delivery_date"]
     assert f["properties"]["delivery_date"]["format"] == "date"
-    assert f["properties"]["model"]["enum"] == MODELS
-    assert f["properties"]["model"]["default"] == "chronos2"
-    assert f["properties"]["target"]["enum"] == ["price", "spread"]
-    assert f["properties"]["target"]["default"] == "price"
-    assert f["properties"]["scheme"]["enum"] == ["holdout", "cv", "rolling"]
-    assert f["properties"]["scheme"]["default"] == "rolling"  # EVAL_PLAN.md primary scheme
+    # No default setting: left out, model, target and scheme are the gate's registered primary.
+    for field, values in [("model", MODELS), ("target", ["price", "spread"]),
+                          ("scheme", ["holdout", "cv", "rolling"])]:
+        prop = f["properties"][field]
+        assert prop["anyOf"] == [{"enum": values, "type": "string"}, {"type": "null"}]
+        assert prop["default"] is None
 
     assert tools["explain_inputs"].input_schema["required"] == ["delivery_date"]
     assert list(tools["explain_inputs"].input_schema["properties"]) == ["delivery_date"]
@@ -172,15 +172,135 @@ def test_registered_primary_is_the_gates_computed_primary(gate_file) -> None:
         assert ok("forecast_price", {"delivery_date": NORMAL, **other})["is_registered_primary"] is False
 
 
+    default = ok("forecast_price", {"delivery_date": NORMAL})
+    assert (default["model"], default["config"], default["is_registered_primary"]) == \
+        ("chronos2", "context_days=170", True)
+
+
 def test_without_a_computed_primary_nothing_is_flagged(gate_file) -> None:
     gate_file(None)
-    out = ok("forecast_price", {"delivery_date": NORMAL, "model": "lightgbm", "target": "spread"})
+    out = ok("forecast_price", {"delivery_date": NORMAL, "model": "lightgbm", "target": "spread",
+                                "scheme": "rolling"})
     assert out["is_registered_primary"] is False and out["registered_primary"].startswith("unknown")
+    assert out["analysis"] == "secondary"
+
+
+def test_analysis_is_registered_primary_exactly_when_flagged(gate_file) -> None:
+    """Under the real primary and under a fake one that an explicit request can equal."""
+    calls = [{}, {"target": "spread"}, {"model": "lightgbm", "target": "spread", "scheme": "rolling"},
+             {"model": "chronos2", "target": "price", "scheme": "rolling"},
+             {"model": "chronos2", "target": "price"}, {"scheme": "cv"}]
+    seen = set()
+    for selection in [s.gate_report()["selection"],
+                      {"primary": {"model": "chronos", "target": "price", "config": "context_days=170"}}]:
+        gate_file(selection)
+        for args in calls:
+            out = ok("forecast_price", {"delivery_date": NORMAL, **args})
+            assert (out["analysis"] == "registered_primary") is out["is_registered_primary"], args
+            seen.add(out["is_registered_primary"])
+            battery = ok("optimise_battery", {"delivery_date": NORMAL, "prices": "forecast", **args})
+            assert battery["analysis"] == out["analysis"], args
+    assert seen == {True, False}
+
+
+def test_gate_fields_are_read_per_call_not_cached(gate_file) -> None:
+    """A cached forecast still reports the gate report as it is now."""
+    args = {"delivery_date": NORMAL, "model": "sarimax", "target": "spread", "scheme": "rolling"}
+    gate_file({"primary": {"model": "chronos", "target": "price", "config": "context_days=170"}})
+    before = ok("forecast_price", args)
+    report = {"passed": True, "checks": [],
+              "selection": {"primary": {"model": "lightgbm", "target": "price", "config": "x=1"}}}
+    s.GATE_REPORT.write_text(json.dumps(report))  # no cache_clear
+    after = ok("forecast_price", args)
+    assert before["registered_primary"].startswith("chronos/") and before["gate_passed"] is False
+    assert after["registered_primary"] == "lightgbm/price/rolling/x=1" and after["gate_passed"] is True
+    assert after["rows"] == before["rows"]
+
+
+@pytest.mark.parametrize("primary", [{"model": "xgboost", "target": "price", "config": "a=1"},
+                                     {"model": "lightgbm", "config": "a=1"},
+                                     {"model": "lightgbm", "target": "spread"}])
+def test_an_unservable_primary_is_refused_but_explicit_requests_still_work(gate_file, primary) -> None:
+    gate_file({"primary": primary})
+    for args in [{}, {"target": "spread"}]:
+        text = error("forecast_price", {"delivery_date": NORMAL, **args})
+        assert "is not one this server can serve" in text and "KeyError" not in text
+    out = ok("forecast_price", {"delivery_date": NORMAL, "model": "lightgbm", "target": "spread",
+                                "scheme": "rolling"})
+    assert out["analysis"] == "secondary" and out["is_registered_primary"] is False
+    assert out["registered_primary"].startswith("unservable")
+
+
+def test_no_primary_refuses_instead_of_falling_back(gate_file) -> None:
+    """Without a computed primary there is nothing to serve by default and nothing to fill
+    a partial request from: a refusal, never another model."""
+    gate_file(None)
+    for tool, args in [("forecast_price", {}), ("forecast_price", {"target": "spread"}),
+                       ("optimise_battery", {"prices": "forecast"})]:
+        text = error(tool, {"delivery_date": NORMAL, **args})
+        assert "eval gate has not recorded a computed primary" in text, (tool, args)
+
+
+@pytest.mark.parametrize("day", [SPRING, NORMAL, AUTUMN])
+def test_no_arguments_serve_the_stored_primary_bit_for_bit(day) -> None:
+    """The default is the primary the gate computed, and its numbers are exactly the
+    stored forecasts the gate scores (gate.stored)."""
+    from power_price_forecast_agent import gate
+
+    primary = s.gate_primary()
+    assert primary is not None
+    out = ok("forecast_price", {"delivery_date": day})
+    assert out["is_registered_primary"] is True and out["analysis"] == "registered_primary"
+    assert (s.MODELS[out["model"]], out["target"], out["config"]) == \
+        (primary["model"], primary["target"], primary["config"])
+    assert out["scheme"] == s.SCHEME_OF_PLAN[s.gate_report()["selection"]["scheme"]]
+    assert out["registered_primary"] == \
+        f"{primary['model']}/{primary['target']}/{out['scheme']}/{primary['config']}"
+
+    df = s.table()
+    selection_rows = gate.selection_rows(df)
+    day_rows = s.rows_by_day()[date.fromisoformat(day)]
+    stored = gate.stored(df, primary)[np.searchsorted(selection_rows, day_rows)]
+    assert np.array_equal(selection_rows[np.searchsorted(selection_rows, day_rows)], day_rows)
+    mine = np.array([[r[c] for c in QF] for r in out["rows"]], dtype=float)
+    np.testing.assert_array_equal(mine, stored)
+
+    battery = ok("optimise_battery", {"delivery_date": day, "prices": "forecast"})
+    assert battery["analysis"] == "registered_primary"
+    assert battery["prices"] == f"forecast:{out['model']}/{out['target']}/{out['scheme']}/{out['config']}"
+    assert [p["price_used_gbp_per_mwh"] for p in battery["per_period"]] == \
+        [r["q50_gbp_per_mwh"] for r in out["rows"]]
+
+
+def test_explicit_request_is_secondary() -> None:
+    """Even the primary's own model, target and scheme, named explicitly, serve the
+    experiment's per-scheme setting, which is not the primary."""
+    primary = s.gate_primary()
+    out = ok("forecast_price", {"delivery_date": NORMAL, "model": "lightgbm", "target": "spread",
+                                "scheme": "rolling"})
+    assert out["is_registered_primary"] is False and out["analysis"] == "secondary"
+    assert out["config"] == s.chosen_configs()["lightgbm", "spread", "rolling"] != primary["config"]
+    battery = ok("optimise_battery", {"delivery_date": NORMAL, "prices": "forecast", "model": "sarimax"})
+    assert battery["analysis"] == "secondary"
+    assert ok("optimise_battery", {"delivery_date": NORMAL, "prices": "actual"})["analysis"] is None
+
+
+def test_partial_arguments_are_filled_from_the_primary() -> None:
+    """target='spread' alone: the primary's model and scheme, the per-scheme config, secondary."""
+    primary = s.gate_primary()
+    out = ok("forecast_price", {"delivery_date": NORMAL, "target": "spread"})
+    assert (s.MODELS[out["model"]], out["target"], out["scheme"]) == \
+        (primary["model"], "spread", s.PRIMARY_SCHEME) == ("lightgbm", "spread", "rolling")
+    assert out["config"] == s.chosen_configs()["lightgbm", "spread", "rolling"]
+    assert out["analysis"] == "secondary" and out["is_registered_primary"] is False
 
 
 def test_day_used_to_choose_the_setting_is_flagged() -> None:
-    assert ok("forecast_price", {"delivery_date": "2025-05-01"})["day_used_to_choose_setting"] is True
-    assert ok("forecast_price", {"delivery_date": NORMAL})["day_used_to_choose_setting"] is False
+    secondary = {"model": "chronos2", "target": "price", "scheme": "rolling"}
+    assert ok("forecast_price", {"delivery_date": "2025-05-01", **secondary})["day_used_to_choose_setting"]
+    assert ok("forecast_price", {"delivery_date": NORMAL, **secondary})["day_used_to_choose_setting"] is False
+    # The primary was chosen on EVAL_PLAN.md's selection period, which holds NORMAL too.
+    assert ok("forecast_price", {"delivery_date": NORMAL})["day_used_to_choose_setting"] is True
 
 
 def test_a_date_outside_the_scheme_is_refused() -> None:
@@ -258,7 +378,8 @@ def test_actual_prices_reproduce_the_backtest_perfect_foresight_revenue(day) -> 
 
 def test_forecast_schedule_matches_the_backtest_on_a_fully_priced_day() -> None:
     """Where every period has a price the backtest's tradable rule and the server's agree."""
-    out = ok("optimise_battery", {"delivery_date": NORMAL, "prices": "forecast", "model": "chronos2"})
+    out = ok("optimise_battery", {"delivery_date": NORMAL, "prices": "forecast", "model": "chronos2",
+                                  "target": "price", "scheme": "rolling"})
     b = pd.read_csv(s.RESULTS / "battery_daily.csv")
     want = b.query("strategy == 'chronos__price__rolling' and settlement_date == @NORMAL")
     assert out["totals"]["realized_revenue_gbp"] == pytest.approx(want["revenue_gbp"].item(), rel=1e-12)

@@ -5,9 +5,13 @@ Usage:  uv run python -m power_price_forecast_agent.mcp_server      (stdio trans
 As-of replay only. For a historical delivery date D every answer is what the
 backtest knew at D-1 10:00 UK (``timeutils.DECISION_LOCAL_TIME``):
 
-* ``forecast_price`` serves the forecasts the experiment stored for D, with the
-  setting the experiment chose (``data/results/metrics.csv``). Nothing is refitted,
-  so the numbers are bit-for-bit the backtest's.
+* ``forecast_price`` serves the forecasts the experiment stored for D. Nothing is
+  refitted, so the numbers are bit-for-bit the backtest's. Without model, target and
+  scheme it serves the registered primary: the setting the eval gate computed by
+  EVAL_PLAN.md's selection rule (``docs/gate_report.json``, ``selection.primary``),
+  and it refuses if the gate has recorded none. Naming any of them gives a
+  secondary analysis with the per-scheme setting the experiment chose
+  (``data/results/metrics.csv``); missing ones are taken from the primary.
 * ``explain_inputs`` re-selects every input vintage from the downloaded history and
   checks it against the modelling table.
 * ``optimise_battery`` runs ``battery.dispatch`` (the backtest's MILP).
@@ -25,7 +29,7 @@ import json
 import os
 from datetime import date
 from functools import lru_cache
-from typing import Annotated, Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -58,6 +62,10 @@ ModelName = Literal["seasonal_naive", "lightgbm", "sarimax", "chronos2"]
 TargetName = Literal["price", "spread"]
 SchemeName = Literal["holdout", "cv", "rolling"]
 QFIELDS = [f"{c}_gbp_per_mwh" for c in QCOLS]
+Analysis = Literal["registered_primary", "secondary"]
+PRIMARY_NOTE = ("Leave model, target and scheme all out to get the registered primary (the primary the "
+                "eval gate computed, docs/gate_report.json). Giving any of them is a secondary analysis "
+                "with the experiment's per-scheme setting; missing ones are taken from the primary")
 
 
 class Refusal(Exception):
@@ -67,13 +75,13 @@ class Refusal(Exception):
 # ======================================================================= inputs
 class ForecastPriceInput(BaseModel):
     delivery_date: Annotated[date, Field(description="UK delivery (settlement) date, YYYY-MM-DD")]
-    model: Annotated[ModelName, Field(description="Forecasting model")] = "chronos2"
-    target: Annotated[TargetName, Field(
+    model: Annotated[ModelName | None, Field(description=f"Forecasting model. {PRIMARY_NOTE}")] = None
+    target: Annotated[TargetName | None, Field(
         description="What the model was fitted to. 'spread' = price - 2.0 x known gas SAP; "
-                    "the output is converted back to power GBP/MWh either way")] = "price"
-    scheme: Annotated[SchemeName, Field(
+                    "the output is converted back to power GBP/MWh either way")] = None
+    scheme: Annotated[SchemeName | None, Field(
         description=f"Evaluation scheme. '{PRIMARY_SCHEME}' is the primary scheme in EVAL_PLAN.md; "
-                    "the others are exploratory")] = PRIMARY_SCHEME
+                    "the others are exploratory")] = None
 
 
 class ExplainInputsInput(BaseModel):
@@ -89,9 +97,10 @@ class OptimiseBatteryInput(BaseModel):
         description="'forecast': median of forecast_price(model, target, scheme); 'actual': realised "
                     "MID prices (perfect foresight); or a list of GBP/MWh, one per settlement period")
     ] = "forecast"
-    model: Annotated[ModelName, Field(description="Used when prices='forecast'")] = "chronos2"
-    target: Annotated[TargetName, Field(description="Used when prices='forecast'")] = "price"
-    scheme: Annotated[SchemeName, Field(description="Used when prices='forecast'")] = PRIMARY_SCHEME
+    model: Annotated[ModelName | None, Field(
+        description=f"Used when prices='forecast'. {PRIMARY_NOTE}")] = None
+    target: Annotated[TargetName | None, Field(description="Used when prices='forecast'")] = None
+    scheme: Annotated[SchemeName | None, Field(description="Used when prices='forecast'")] = None
     power_mw: Annotated[float, Field(gt=0, description="Grid-side charge/discharge limit, MW")] = 50.0
     energy_mwh: Annotated[float, Field(gt=0, description="Usable energy capacity, MWh")] = 100.0
     efficiency_each_way: Annotated[float, Field(gt=0, le=1, description="Charge and discharge "
@@ -130,7 +139,15 @@ class ForecastPriceOutput(BaseModel):
     gate_passed: bool = Field(description="EVAL_PLAN.md section 7 gate (docs/gate_report.json)")
     data_period: Literal["development", "holdout"]
     day_used_to_choose_setting: bool = Field(
-        description="True if this day was in the series the setting was chosen on (in-sample)")
+        description="True if this day was in the series the setting was chosen on (in-sample). "
+                    "For the primary that is EVAL_PLAN.md's selection period. For secondary "
+                    "requests it follows the experiment's per-scheme choice period (rolling: 2025), "
+                    "but every rolling day from 2025-01-01 to 2026-10-31 was scored when the gate "
+                    "chose the primary")
+    analysis: Analysis = Field(
+        description="'registered_primary' exactly when is_registered_primary is true: the response is "
+                    "the gate's computed primary. Always so when model, target and scheme are all left "
+                    "out. 'secondary': any other setting; exploratory, not the primary")
     is_registered_primary: bool = Field(
         description="True if model, target, scheme and config equal the primary the eval gate "
                     "computed by EVAL_PLAN.md's selection rule (docs/gate_report.json)")
@@ -205,6 +222,8 @@ class OptimiseBatteryOutput(BaseModel):
     data_period: Literal["development", "holdout"]
     gate_passed: bool
     prices: str = Field(description="'actual', 'list' or 'forecast:<model>/<target>/<scheme>/<config>'")
+    analysis: Analysis | None = Field(
+        description="For forecast prices, as forecast_price's 'analysis'; null for actual or list prices")
     tradable_rule: str
     battery: dict[str, float]
     per_period: list[BatteryPeriod]
@@ -295,12 +314,90 @@ def used_to_choose(day: date, scheme: str) -> bool:
     return first <= day.isoformat() <= last
 
 
-# ==================================================================== forecast
-@lru_cache(maxsize=512)
-def forecast(day: date, model: str, target: str, scheme: str) -> ForecastPriceOutput:
-    rows = check_day(day, "forecast_price")
+# ===================================================================== setting
+TOOL_NAME = {v: k for k, v in MODELS.items()}  # result-file model name -> tool model name
+NO_PRIMARY = ("the eval gate has not recorded a computed primary in docs/gate_report.json "
+              "(selection.primary), so there is no registered primary to serve and none is assumed. "
+              "Run `uv run python -m power_price_forecast_agent.gate`, or name all of model, target and "
+              "scheme for a secondary analysis")
+
+
+class Setting(NamedTuple):
+    model: str  # tool name
+    stored: str  # name in the result files
+    target: str
+    scheme: str
+    config: str
+    is_primary: bool
+
+
+def primary_setting() -> tuple[str, str, str, str] | None:
+    """(stored model, target, scheme, config) of the gate's computed primary, or None if
+    the gate recorded none. A primary this server cannot serve is refused."""
+    selection = gate_report().get("selection", {})
+    p = selection.get("primary")
+    if not p:
+        return None
+    plan_scheme = selection.get("scheme", prereg.plan()["selection"]["scheme"])
+    if not isinstance(p, dict) or plan_scheme not in SCHEME_OF_PLAN \
+            or p.get("model") not in TOOL_NAME or p.get("target") not in ("price", "spread") \
+            or not isinstance(p.get("config"), str):
+        raise Refusal(f"the gate's computed primary {p} with scheme '{plan_scheme}' "
+                      "(docs/gate_report.json) is not one this server can serve; name all of "
+                      "model, target and scheme for a secondary analysis")
+    return p["model"], p["target"], SCHEME_OF_PLAN[plan_scheme], p["config"]
+
+
+def required_primary() -> tuple[str, str, str, str]:
+    primary = primary_setting()
+    if primary is None:
+        raise Refusal(NO_PRIMARY)
+    return primary
+
+
+def resolve(model: str | None, target: str | None, scheme: str | None) -> Setting:
+    """No model, target or scheme: the gate's computed primary, with its config. Otherwise a
+    secondary analysis with the experiment's per-scheme config; missing arguments are taken
+    from the primary. Never a silent fallback when the gate has no primary."""
+    if model is None and target is None and scheme is None:
+        stored, target, scheme, config = required_primary()
+        return Setting(TOOL_NAME[stored], stored, target, scheme, config, True)
+    if None in (model, target, scheme):  # partial: fill from the primary, so it must exist
+        primary = required_primary()
+        p_stored, p_target, p_scheme, _ = primary
+        model = TOOL_NAME[p_stored] if model is None else model
+        target = p_target if target is None else target
+        scheme = p_scheme if scheme is None else scheme
+    else:  # fully explicit: needs no primary; flagged only if it equals a servable one
+        try:
+            primary = primary_setting()
+        except Refusal:
+            primary = None
     stored = MODELS[model]
     config = chosen_configs()[stored, target, scheme]
+    return Setting(model, stored, target, scheme, config, (stored, target, scheme, config) == primary)
+
+
+def registered_primary_label() -> str:
+    try:
+        primary = primary_setting()
+    except Refusal as err:
+        return f"unservable: {err}"
+    if primary is None:
+        return "unknown: the eval gate has not recorded a computed primary (run power_price_forecast_agent.gate)"
+    return "/".join(primary)
+
+
+def in_selection_period(day: date) -> bool:
+    s = prereg.plan()["selection"]
+    return s["start"] <= day.isoformat() <= s["end"]
+
+
+# ==================================================================== forecast
+@lru_cache(maxsize=512)
+def forecast(day: date, setting: Setting) -> ForecastPriceOutput:
+    rows = check_day(day, "forecast_price")
+    model, stored, target, scheme, config = setting[:5]
     window = scheme_window(day, stored, scheme)
     f = pd.read_parquet(RESULTS / "forecasts" / f"{stored}__{target}.parquet",
                         filters=[("window", "==", window), ("config", "==", config),
@@ -316,7 +413,6 @@ def forecast(day: date, model: str, target: str, scheme: str) -> ForecastPriceOu
         raise Refusal(f"stored {model} {target} quantiles for {day} cross; not served")
 
     tab = table().iloc[rows]
-    primary = gate_primary()
     out_rows = []
     for sp, start, values in zip(tab["settlement_period"], tab["start_utc"], q):
         cells = {k: (float(v) if np.isfinite(v) else None) for k, v in zip(QFIELDS, values)}
@@ -325,17 +421,22 @@ def forecast(day: date, model: str, target: str, scheme: str) -> ForecastPriceOu
         delivery_date=day.isoformat(), decision_time_utc=iso(decision_time_utc(day)),
         model=model, target=target, scheme=scheme, config=config, window=window,
         gate_passed=gate_passed(), data_period="development",
-        day_used_to_choose_setting=used_to_choose(day, scheme),
-        is_registered_primary=primary is not None and (stored, target, config, scheme) == (
-            primary["model"], primary["target"], primary["config"], PRIMARY_SCHEME),
-        registered_primary=(f"{primary['model']}/{primary['target']}/{PRIMARY_SCHEME}/{primary['config']}"
-                            if primary else "unknown: the eval gate has not recorded a computed "
-                                            "primary (run power_price_forecast_agent.gate)"),
+        day_used_to_choose_setting=(in_selection_period(day) if setting.is_primary
+                                    else used_to_choose(day, scheme)),
+        analysis="registered_primary" if setting.is_primary else "secondary",
+        is_registered_primary=setting.is_primary, registered_primary=registered_primary_label(),
         quantile_levels=[float(x) for x in QUANTILES], rows=out_rows)
 
 
+def forecast_response(day: date, setting: Setting) -> ForecastPriceOutput:
+    """The cached forecast with the gate report's fields read now, not when it was cached."""
+    return forecast(day, setting).model_copy(update={
+        "gate_passed": gate_passed(), "registered_primary": registered_primary_label()})
+
+
 def forecast_price_impl(a: ForecastPriceInput) -> ForecastPriceOutput:
-    return forecast(a.delivery_date, a.model, a.target, a.scheme)
+    check_day(a.delivery_date, "forecast_price")  # refuse and log a locked date before anything else
+    return forecast_response(a.delivery_date, resolve(a.model, a.target, a.scheme))
 
 
 # ====================================================================== inputs
@@ -491,16 +592,16 @@ def optimise_battery_impl(a: OptimiseBatteryInput) -> OptimiseBatteryOutput:
         if len(a.prices) != n:
             raise Refusal(f"'prices' has {len(a.prices)} values but {day} has {n} settlement periods")
         price, tradable, label = np.array(a.prices, float), np.ones(n, bool), "list"
-        rule = "every period"
+        rule, analysis = "every period", None
     elif a.prices == "actual":
-        price, label = actual, "actual"
+        price, label, analysis = actual, "actual", None
         tradable = np.isfinite(actual)
         rule = "periods with a realised MID price (as the backtest's perfect foresight)"
     else:
-        f = forecast(day, a.model, a.target, a.scheme)
+        f = forecast_response(day, resolve(a.model, a.target, a.scheme))
         price = np.array([np.nan if r.q50_gbp_per_mwh is None else r.q50_gbp_per_mwh for r in f.rows])
         tradable = np.isfinite(price)
-        label = f"forecast:{a.model}/{a.target}/{a.scheme}/{f.config}"
+        label, analysis = f"forecast:{f.model}/{f.target}/{f.scheme}/{f.config}", f.analysis
         rule = "periods with a forecast median (known at the decision time)"
     battery = Battery(power_mw=a.power_mw, energy_mwh=a.energy_mwh,
                       charge_eff=a.efficiency_each_way, discharge_eff=a.efficiency_each_way,
@@ -517,7 +618,8 @@ def optimise_battery_impl(a: OptimiseBatteryInput) -> OptimiseBatteryOutput:
     discharged = float(discharge.sum() * HOURS)
     return OptimiseBatteryOutput(
         delivery_date=day.isoformat(), decision_time_utc=iso(decision_time_utc(day)),
-        data_period="development", gate_passed=gate_passed(), prices=label, tradable_rule=rule,
+        data_period="development", gate_passed=gate_passed(), prices=label, analysis=analysis,
+        tradable_rule=rule,
         battery={k: float(v) for k, v in battery.__dict__.items()}, per_period=per,
         totals=BatteryTotals(
             expected_revenue_gbp=revenue(charge, discharge, price),
@@ -563,12 +665,16 @@ def create_server() -> MCPServer:
     server = MCPServer("power-price-forecast", instructions=(
         "As-of replay of GB day-ahead power price forecasts and battery valuation. For delivery "
         "date D every tool uses only what was knowable at D-1 10:00 UK. Development data only "
-        f"(to {testlock.development_end()}); check gate_passed before quoting any number."))
+        f"(to {testlock.development_end()}); check gate_passed before quoting any number. Leave "
+        "model, target and scheme out to get the registered primary; anything else is a secondary "
+        "analysis (see each response's 'analysis')."))
     for name, doc, model, impl, out in [
         ("forecast_price",
          "Quantile forecast (GBP/MWh of power) for each settlement period of a delivery date, as the "
-         "backtest made it at D-1 10:00 UK. Serves the stored forecast with the setting the experiment "
-         "chose; nothing is refitted.", ForecastPriceInput, forecast_price_impl, ForecastPriceOutput),
+         "backtest made it at D-1 10:00 UK. With no model, target or scheme: the registered primary's "
+         "stored forecast. Otherwise the stored forecast of the experiment's per-scheme setting, "
+         "labelled secondary. Nothing is refitted.",
+         ForecastPriceInput, forecast_price_impl, ForecastPriceOutput),
         ("explain_inputs",
          "Where each model input for a delivery date came from: source, publication time of the vintage "
          "used, whether it was the newest at or before the decision time, the gas day behind the known "
@@ -576,7 +682,8 @@ def create_server() -> MCPServer:
          ExplainInputsInput, explain_inputs_impl, ExplainInputsOutput),
         ("optimise_battery",
          "Battery schedule for one delivery date from the backtest's MILP, at forecast (median), actual "
-         "(perfect foresight) or given prices. Starts and ends the day at initial_soc_frac.",
+         "(perfect foresight) or given prices. Forecast prices are the registered primary's unless "
+         "model, target or scheme is given. Starts and ends the day at initial_soc_frac.",
          OptimiseBatteryInput, optimise_battery_impl, OptimiseBatteryOutput),
     ]:
         server.add_tool(_flat_tool(name, doc, model, impl, out), name=name, description=doc)
