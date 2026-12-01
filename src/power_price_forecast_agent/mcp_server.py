@@ -248,20 +248,28 @@ def chosen_configs() -> dict[tuple[str, str, str], str]:
     return {(r.model, r.target, r.scheme): r.config for r in m.itertuples()}
 
 
-def gate_report() -> dict:
+def raw_gate_report() -> Any:
+    """The parsed gate report as written, or None if it is missing or not JSON."""
     try:
         return json.loads(GATE_REPORT.read_text())
     except (OSError, ValueError):
-        return {}
+        return None
+
+
+def gate_report() -> dict:
+    report = raw_gate_report()
+    return report if isinstance(report, dict) else {}
 
 
 def gate_passed() -> bool:
-    return bool(gate_report().get("passed", False))
+    """True only when the report says ``"passed": true``; a string, number or null is not a pass."""
+    return gate_report().get("passed") is True
 
 
 def gate_primary() -> dict | None:
     """The primary the gate computed with selection.py, or None before such a run."""
-    return gate_report().get("selection", {}).get("primary")
+    selection = gate_report().get("selection")
+    return selection.get("primary") if isinstance(selection, dict) else None
 
 
 def iso(t) -> str:
@@ -334,18 +342,36 @@ class Setting(NamedTuple):
 def primary_setting() -> tuple[str, str, str, str] | None:
     """(stored model, target, scheme, config) of the gate's computed primary, or None if
     the gate recorded none. A primary this server cannot serve is refused."""
-    selection = gate_report().get("selection", {})
-    p = selection.get("primary")
-    if not p:
+    def unservable(what: str) -> Refusal:
+        return Refusal(f"the gate's computed primary in docs/gate_report.json is not one this server "
+                       f"can serve ({what}); name all of model, target and scheme for a secondary analysis")
+
+    report = raw_gate_report()
+    if report is None:
         return None
+    if not isinstance(report, dict):
+        raise unservable(f"the report is a JSON {type(report).__name__}, not an object")
+    selection = report.get("selection")
+    if selection is None:
+        return None
+    if not isinstance(selection, dict):
+        raise unservable(f"'selection' is a JSON {type(selection).__name__}, not an object")
+    p = selection.get("primary")
+    if p is None or p == {}:
+        return None
+    if not isinstance(p, dict):
+        raise unservable(f"'selection.primary' is {p!r}, not an object")
     plan_scheme = selection.get("scheme", prereg.plan()["selection"]["scheme"])
-    if not isinstance(p, dict) or plan_scheme not in SCHEME_OF_PLAN \
-            or p.get("model") not in TOOL_NAME or p.get("target") not in ("price", "spread") \
-            or not isinstance(p.get("config"), str):
-        raise Refusal(f"the gate's computed primary {p} with scheme '{plan_scheme}' "
-                      "(docs/gate_report.json) is not one this server can serve; name all of "
-                      "model, target and scheme for a secondary analysis")
-    return p["model"], p["target"], SCHEME_OF_PLAN[plan_scheme], p["config"]
+    if not isinstance(plan_scheme, str) or plan_scheme not in SCHEME_OF_PLAN:
+        raise unservable(f"scheme {plan_scheme!r}")
+    model, target, config = (p.get(k) for k in ("model", "target", "config"))
+    if not isinstance(model, str) or model not in TOOL_NAME:
+        raise unservable(f"model {model!r}")
+    if not isinstance(target, str) or target not in ("price", "spread"):
+        raise unservable(f"target {target!r}")
+    if not isinstance(config, str):
+        raise unservable(f"config {config!r}")
+    return model, target, SCHEME_OF_PLAN[plan_scheme], config
 
 
 def required_primary() -> tuple[str, str, str, str]:
@@ -403,6 +429,11 @@ def forecast(day: date, setting: Setting) -> ForecastPriceOutput:
                         filters=[("window", "==", window), ("config", "==", config),
                                  ("row", ">=", int(rows[0])), ("row", "<=", int(rows[-1]))])
     f = f.sort_values("row")
+    if setting.is_primary and f.empty:
+        raise Refusal(f"the gate's computed primary {stored}/{target}/{scheme}/{config} has no stored "
+                      f"forecast for {day} (window {window}) in data/results/forecasts/{stored}__{target}"
+                      ".parquet. The primary is served only from its stored forecasts, so this is "
+                      "refused and no other setting is substituted")
     if not np.array_equal(f["row"].to_numpy(), rows):
         raise Refusal(f"stored {model} {target} forecast for {day} is incomplete "
                       f"({len(f)} of {len(rows)} periods)")
@@ -429,8 +460,9 @@ def forecast(day: date, setting: Setting) -> ForecastPriceOutput:
 
 
 def forecast_response(day: date, setting: Setting) -> ForecastPriceOutput:
-    """The cached forecast with the gate report's fields read now, not when it was cached."""
-    return forecast(day, setting).model_copy(update={
+    """A deep copy of the cached forecast (a caller can never change the cache), with the
+    gate report's fields read now, not when it was cached."""
+    return forecast(day, setting).model_copy(deep=True, update={
         "gate_passed": gate_passed(), "registered_primary": registered_primary_label()})
 
 

@@ -185,50 +185,120 @@ def test_without_a_computed_primary_nothing_is_flagged(gate_file) -> None:
     assert out["analysis"] == "secondary"
 
 
+FAKE_CHRONOS = {"primary": {"model": "chronos", "target": "price", "config": "context_days=170"}}
+EXPLICIT = {"model": "lightgbm", "target": "spread", "scheme": "rolling"}
+
+
 def test_analysis_is_registered_primary_exactly_when_flagged(gate_file) -> None:
-    """Under the real primary and under a fake one that an explicit request can equal."""
-    calls = [{}, {"target": "spread"}, {"model": "lightgbm", "target": "spread", "scheme": "rolling"},
-             {"model": "chronos2", "target": "price", "scheme": "rolling"},
-             {"model": "chronos2", "target": "price"}, {"scheme": "cv"}]
-    seen = set()
-    for selection in [s.gate_report()["selection"],
-                      {"primary": {"model": "chronos", "target": "price", "config": "context_days=170"}}]:
+    """Each call's expected flag is stated, including an explicit request that resolves to
+    exactly the (fake) primary's setting and so is the primary."""
+    real = s.gate_report()["selection"]
+    cases = [
+        (real, {}, True),
+        (real, {"target": "spread"}, False),
+        (real, EXPLICIT, False),
+        (real, {"model": "chronos2", "target": "price", "scheme": "rolling"}, False),
+        (FAKE_CHRONOS, {}, True),
+        (FAKE_CHRONOS, {"model": "chronos2", "target": "price", "scheme": "rolling"}, True),
+        (FAKE_CHRONOS, {"model": "chronos2", "target": "price"}, True),
+        (FAKE_CHRONOS, {"target": "price"}, True),
+        (FAKE_CHRONOS, {"scheme": "cv"}, False),
+        (FAKE_CHRONOS, {"target": "spread"}, False),
+        (FAKE_CHRONOS, EXPLICIT, False),
+    ]
+    for selection, args, expected in cases:
         gate_file(selection)
-        for args in calls:
-            out = ok("forecast_price", {"delivery_date": NORMAL, **args})
-            assert (out["analysis"] == "registered_primary") is out["is_registered_primary"], args
-            seen.add(out["is_registered_primary"])
-            battery = ok("optimise_battery", {"delivery_date": NORMAL, "prices": "forecast", **args})
-            assert battery["analysis"] == out["analysis"], args
-    assert seen == {True, False}
+        out = ok("forecast_price", {"delivery_date": NORMAL, **args})
+        assert out["is_registered_primary"] is expected, (selection, args)
+        assert out["analysis"] == ("registered_primary" if expected else "secondary"), (selection, args)
+        battery = ok("optimise_battery", {"delivery_date": NORMAL, "prices": "forecast", **args})
+        assert battery["analysis"] == out["analysis"], (selection, args)
 
 
 def test_gate_fields_are_read_per_call_not_cached(gate_file) -> None:
-    """A cached forecast still reports the gate report as it is now."""
+    """A cached forecast (a real cache hit) still reports the gate report as it is now."""
     args = {"delivery_date": NORMAL, "model": "sarimax", "target": "spread", "scheme": "rolling"}
-    gate_file({"primary": {"model": "chronos", "target": "price", "config": "context_days=170"}})
+    gate_file(FAKE_CHRONOS)
     before = ok("forecast_price", args)
     report = {"passed": True, "checks": [],
               "selection": {"primary": {"model": "lightgbm", "target": "price", "config": "x=1"}}}
     s.GATE_REPORT.write_text(json.dumps(report))  # no cache_clear
+    hits = s.forecast.cache_info().hits
     after = ok("forecast_price", args)
+    assert s.forecast.cache_info().hits == hits + 1  # served from the cache
     assert before["registered_primary"].startswith("chronos/") and before["gate_passed"] is False
     assert after["registered_primary"] == "lightgbm/price/rolling/x=1" and after["gate_passed"] is True
     assert after["rows"] == before["rows"]
 
 
-@pytest.mark.parametrize("primary", [{"model": "xgboost", "target": "price", "config": "a=1"},
-                                     {"model": "lightgbm", "config": "a=1"},
-                                     {"model": "lightgbm", "target": "spread"}])
-def test_an_unservable_primary_is_refused_but_explicit_requests_still_work(gate_file, primary) -> None:
-    gate_file({"primary": primary})
-    for args in [{}, {"target": "spread"}]:
-        text = error("forecast_price", {"delivery_date": NORMAL, **args})
-        assert "is not one this server can serve" in text and "KeyError" not in text
-    out = ok("forecast_price", {"delivery_date": NORMAL, "model": "lightgbm", "target": "spread",
-                                "scheme": "rolling"})
+def test_a_returned_forecast_cannot_change_the_cache(gate_file) -> None:
+    gate_file(s.gate_report()["selection"])
+    setting = s.resolve(None, None, None)
+    first = s.forecast_response(date.fromisoformat(NORMAL), setting)
+    want = first.rows[0].q50_gbp_per_mwh
+    first.rows[0].q50_gbp_per_mwh = -999.0
+    first.rows.append(first.rows[0])
+    second = s.forecast_response(date.fromisoformat(NORMAL), setting)
+    assert s.forecast.cache_info().hits >= 1
+    assert second.rows[0].q50_gbp_per_mwh == want != -999.0
+    assert len(second.rows) == periods_in_day(date.fromisoformat(NORMAL))
+    assert second.rows is not first.rows and second.rows[0] is not first.rows[0]
+
+
+@pytest.mark.parametrize("passed, expected", [(True, True), ("false", False), ("true", False),
+                                              (1, False), (None, False), ("missing", False)])
+def test_gate_passed_only_for_the_boolean_true(gate_file, passed, expected) -> None:
+    gate_file(s.gate_report()["selection"])
+    report = json.loads(s.GATE_REPORT.read_text())
+    report.pop("passed")
+    if passed != "missing":
+        report["passed"] = passed
+    s.GATE_REPORT.write_text(json.dumps(report))
+    assert ok("forecast_price", {"delivery_date": NORMAL})["gate_passed"] is expected
+    assert ok("optimise_battery", {"delivery_date": NORMAL, "prices": "actual"})["gate_passed"] is expected
+
+
+UNSERVABLE = {
+    "unknown model": {"selection": {"primary": {"model": "xgboost", "target": "price", "config": "a=1"}}},
+    "no target": {"selection": {"primary": {"model": "lightgbm", "config": "a=1"}}},
+    "no config": {"selection": {"primary": {"model": "lightgbm", "target": "spread"}}},
+    "list model": {"selection": {"primary": {"model": ["lightgbm"], "target": "spread", "config": "a=1"}}},
+    "list scheme": {"selection": {"scheme": ["monthly_rolling"], **FAKE_CHRONOS}},
+    "unknown scheme": {"selection": {"scheme": "weekly", **FAKE_CHRONOS}},
+    "primary not an object": {"selection": {"primary": ["lightgbm"]}},
+    "selection a list": {"selection": [1]},
+    "selection a string": {"selection": "lightgbm"},
+    "report a list": [1, 2],
+}
+
+
+@pytest.mark.parametrize("name", list(UNSERVABLE))
+def test_an_unservable_primary_is_refused_but_explicit_requests_still_work(gate_file, name) -> None:
+    gate_file(None)
+    report = UNSERVABLE[name]
+    if isinstance(report, dict):
+        report = {"passed": False, "checks": [], **report}
+    s.GATE_REPORT.write_text(json.dumps(report))
+    for tool, args in [("forecast_price", {}), ("forecast_price", {"target": "spread"}),
+                       ("optimise_battery", {"prices": "forecast"})]:
+        text = error(tool, {"delivery_date": NORMAL, **args})
+        assert "is not one this server can serve" in text, (name, tool, args, text)
+        assert "Error:" not in text and "failed:" not in text, text
+    out = ok("forecast_price", {"delivery_date": NORMAL, **EXPLICIT})
     assert out["analysis"] == "secondary" and out["is_registered_primary"] is False
     assert out["registered_primary"].startswith("unservable")
+    assert ok("optimise_battery", {"delivery_date": NORMAL, "prices": "forecast", **EXPLICIT})["analysis"] \
+        == "secondary"
+
+
+def test_a_primary_config_with_no_stored_forecast_is_refused_clearly(gate_file) -> None:
+    gate_file({"primary": {"model": "lightgbm", "target": "spread", "config": "nope=1"}})
+    for tool, args in [("forecast_price", {}), ("optimise_battery", {"prices": "forecast"})]:
+        text = error(tool, {"delivery_date": NORMAL, **args})
+        assert "the gate's computed primary lightgbm/spread/rolling/nope=1 has no stored forecast" in text
+        assert "no other setting is substituted" in text
+    out = ok("forecast_price", {"delivery_date": NORMAL, **EXPLICIT})
+    assert out["analysis"] == "secondary" and out["config"] != "nope=1"
 
 
 def test_no_primary_refuses_instead_of_falling_back(gate_file) -> None:
